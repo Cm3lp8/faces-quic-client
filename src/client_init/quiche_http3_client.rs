@@ -445,7 +445,9 @@ pub fn run(
                                         "[faces_diag][quic_client][loop] stream_id_notified path={} conn_id={} stream_id={}",
                                         request_path, trace_id, stream_id
                                     );
+                                    #[cfg(not(target_os = "android"))]
                                     my_log::debug(format!("sended succes [{:?}]", header_req));
+                                    #[cfg(not(target_os = "android"))]
                                     println!("[{:?}]", format!("sended succes [{:?}]", header_req));
                                 }
                                 Err(e) => {

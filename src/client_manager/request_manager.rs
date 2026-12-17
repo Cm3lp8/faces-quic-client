@@ -196,6 +196,7 @@ mod queue_builder {
     impl RequestQueue {
         pub fn pop_request(&self) -> Option<(Http3Request, crossbeam::channel::Sender<Instant>)> {
             if let Ok(new_req) = self.queue.try_recv() {
+                #[cfg(not(target_os = "android"))]
                 debug!("sending next request [{:?}]", new_req);
                 Some(new_req)
             } else {

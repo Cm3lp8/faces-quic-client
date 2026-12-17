@@ -1228,6 +1228,7 @@ mod response_builder {
                         return false;
                     }
 
+                    #[cfg(not(target_os = "android"))]
                     debug!("Headers [{:?}]", headers.headers());
                     self.headers = Some(headers.headers().to_vec());
 
