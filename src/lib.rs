@@ -5,7 +5,16 @@ pub use server_tls::{ServerTlsConfig, ServerTlsError};
 mod client_init;
 mod client_manager;
 mod client_traits;
+#[cfg(not(target_os = "android"))]
 mod my_log;
+// Desktop diagnostics refer to a host file and may format request bodies.
+// Never open a diagnostics file or format a media request on the phone.
+#[cfg(target_os = "android")]
+mod my_log {
+    pub fn init() {}
+    pub fn debug(_: impl std::fmt::Debug) {}
+    pub fn log(_: &str) {}
+}
 mod thread_controller;
 
 pub use crate::client_config::{ClientConfig, ConnexionInfos};
