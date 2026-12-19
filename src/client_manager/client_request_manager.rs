@@ -388,7 +388,8 @@ mod client_request_mngr {
             req_id: Uuid,
             http3_request: &mut Vec<Http3RequestPrep>,
             registration: &ResponseRegistration,
-        ) -> Result<(), ()> {
+        ) -> Result<Option<crate::client_manager::uploads::Lease>, ()> {
+            let upload = self.request_head.reserve_data(http3_request, registration)?;
             let mut remaining = Vec::new();
             for req in http3_request.drain(..) {
                 if let Http3RequestPrep::Header(mut header_req) = req {
@@ -428,7 +429,7 @@ mod client_request_mngr {
                 }
             }
             *http3_request = remaining;
-            Ok(())
+            Ok(upload)
         }
 
         fn wait_stream_ids_for_request(
@@ -499,7 +500,7 @@ mod client_request_mngr {
                         Some(StreamSub::Downstream(Arc::new(stream_cb))),
                         req_id,
                     );
-                    self.enqueue_headers_for_request(
+                    let upload = self.enqueue_headers_for_request(
                         "downstream",
                         &path,
                         req_id,
@@ -541,13 +542,13 @@ mod client_request_mngr {
                             Http3RequestPrep::Body(body_req) => {
                                 my_log::debug(&body_req);
                                 self.request_head
-                                    .send_body(stream_id, 8192, body_req.take());
+                                    .send_reader(stream_id, 8192, body_req.take());
                             }
                             _ => my_log::log("no body"),
                         }
                     }
 
-                    prepared.into_waiter(&stream_ids)
+                    prepared.into_waiter(&stream_ids).map(|w| w.hold_upload(upload))
                 }
                 Err(()) => Err(()),
             }
@@ -568,7 +569,7 @@ mod client_request_mngr {
                         None,
                         req_id,
                     );
-                    self.enqueue_headers_for_request(
+                    let upload = self.enqueue_headers_for_request(
                         "builder",
                         &path,
                         req_id,
@@ -587,7 +588,7 @@ mod client_request_mngr {
                                 my_log::debug(&body_req);
                                 let body = body_req.take();
                                 let body_len = body.len();
-                                self.request_head.send_body(stream_id, 8192, body);
+                                self.request_head.send_reader(stream_id, 8192, body);
                                 trace!(
                                     "[faces_diag][quic_client][request] body_enqueued kind=builder path={} request_id={} stream_id={} conn_id={} body_len={}",
                                     Self::path_for_log(&path),
@@ -601,7 +602,7 @@ mod client_request_mngr {
                         }
                     }
 
-                    prepared.into_waiter(&stream_ids)
+                    prepared.into_waiter(&stream_ids).map(|w| w.hold_upload(upload))
                 }
                 Err(()) => Err(()),
             }
@@ -633,7 +634,7 @@ mod client_request_mngr {
                         None,
                         request_id,
                     );
-                    self.enqueue_headers_for_request(
+                    let upload = self.enqueue_headers_for_request(
                         "direct",
                         &path,
                         request_id,
@@ -654,13 +655,13 @@ mod client_request_mngr {
                         match req {
                             Http3RequestPrep::Body(body_req) => {
                                 self.request_head
-                                    .send_body(stream_id, 8192, body_req.take());
+                                    .send_reader(stream_id, 8192, body_req.take());
                             }
                             _ => {}
                         }
                     }
 
-                    prepared.into_waiter(&stream_ids)
+                    prepared.into_waiter(&stream_ids).map(|w| w.hold_upload(upload))
                 }
                 Err(()) => Err(()),
             }

@@ -1,3 +1,4 @@
+mod upload;
 use super::*;
 use crate::client_manager::{
     request_manager::HeaderRequest,
@@ -62,9 +63,17 @@ fn immediate_response_before_caller_receives_stream_ids_is_not_lost() {
             fixture.epoch.clone(),
         );
         let prepared = fixture.prepare(streamable);
+        let pool = crate::client_manager::uploads::Uploads::default();
+        let conn = pool.connection(1);
+        let lease = pool
+            .reserve(&prepared.registration(), vec![7; 8193])
+            .unwrap();
         let (header, ids) = header(&prepared);
         // This is the same operation the QUIC loop performs before its next flush.
         header.finish_open(0, "connection", 1).unwrap();
+        conn.opened(&prepared.registration(), 0, "connection");
+        conn.finished(0, "connection");
+        assert!(!conn.drive("connection", |_, _, _| panic!()));
         head.send_response(Http3Response::new_header(
             0,
             "connection".into(),
@@ -97,7 +106,8 @@ fn immediate_response_before_caller_receives_stream_ids_is_not_lost() {
         }
         let waiter = prepared
             .into_waiter(&ids.recv_timeout(WAIT).unwrap())
-            .unwrap();
+            .unwrap()
+            .hold_upload(Some(lease));
         assert_eq!(
             waiter
                 .wait_response_with_timeout(WAIT)

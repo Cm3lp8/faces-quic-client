@@ -860,6 +860,7 @@ mod response_builder {
     /// Wait response while blocking, timeout after N Seconds
     #[allow(warnings)]
     pub struct WaitPeerResponse {
+        upload: Option<crate::client_manager::uploads::Lease>,
         stream_id: u64,
         connexion_id: String,
         response_channel: crossbeam::channel::Receiver<CompletedResponse>,
@@ -867,6 +868,11 @@ mod response_builder {
         thread_controller: ThreadController,
     }
     impl WaitPeerResponse {
+        pub(crate) fn hold_upload(mut self, lease: Option<crate::client_manager::uploads::Lease>) -> Self {
+            self.upload = lease;
+            self
+        }
+
         pub fn new(
             stream_ids: &(u64, String),
             response_channel: crossbeam::channel::Receiver<CompletedResponse>,
@@ -874,6 +880,7 @@ mod response_builder {
             thread_controller: &ThreadController,
         ) -> WaitPeerResponse {
             WaitPeerResponse {
+                upload: None,
                 stream_id: stream_ids.0,
                 connexion_id: stream_ids.1.to_owned(),
                 response_channel,
@@ -920,6 +927,13 @@ mod response_builder {
             &self,
             timeout: Duration,
         ) -> Result<CompletedResponse, crossbeam::channel::RecvError> {
+            let result = self.receive(timeout);
+            if let Some(upload) = &self.upload {
+                upload.release(result.is_err());
+            }
+            result
+        }
+        fn receive(&self, timeout: Duration) -> Result<CompletedResponse, crossbeam::channel::RecvError> {
             let started_at = Instant::now();
             trace!(
                 "[faces_diag][quic_client][response_wait] start stream_id={} conn_id={} timeout_ms={}",

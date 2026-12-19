@@ -33,6 +33,8 @@ pub(crate) struct ResponseRegistration {
     expected_generation: u64,
     controller: ThreadController,
     request_id: Uuid,
+    pub(crate) streamable: bool,
+    pub(crate) subscribed: bool,
 }
 impl std::fmt::Debug for ResponseRegistration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -48,6 +50,32 @@ impl ResponseRegistration {
             && generation == self.expected_generation
             && self.connection_generation.load(Ordering::Acquire) == self.expected_generation
     }
+    pub(crate) fn generation(&self) -> u64 {
+        self.expected_generation
+    }
+    pub(crate) fn current_generation(&self) -> bool {
+        self.is_current(self.expected_generation)
+    }
+    pub(crate) fn same_request(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    // Do not hold either lock around the transport call. Busy is not revocation.
+    pub(crate) fn upload_ready(&self, ids: &(u64, String), generation: u64) -> Option<bool> {
+        if !self.is_current(generation) {
+            return Some(false);
+        }
+        let state = self.state.try_lock().ok()?;
+        let table = self.table.try_lock().ok()?;
+        Some(
+            matches!(&*state, RegistrationState::Registered(bound) if bound == ids)
+                && table
+                    .get(ids)
+                    .is_some_and(|entry| entry.get_request_id() == self.request_id)
+                && self.is_current(generation),
+        )
+    }
+
     pub(crate) fn is_pending(&self, generation: u64) -> bool {
         self.is_current(generation)
             && matches!(*self.state.lock().unwrap(), RegistrationState::Pending(_))
@@ -78,6 +106,35 @@ impl ResponseRegistration {
         log::trace!("[faces_diag][quic_client][response] waiter_registered source=synchronous path={} request_id={} stream_id={} conn_id={} table_size={}", path, self.request_id, ids.0, ids.1, size);
         Ok(())
     }
+    // A waiter may be dropped by a response callback. Never wait for its
+    // table here. If busy, the owning connection retries on its next poll.
+    pub(crate) fn try_cancel_upload(&self) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        let response = if let RegistrationState::Registered(ids) = &*state {
+            let Ok(mut table) = self.table.try_lock() else {
+                return false;
+            };
+            if self.epoch.load(Ordering::Acquire) == self.expected_epoch
+                && table
+                    .get(ids)
+                    .is_some_and(|entry| entry.get_request_id() == self.request_id)
+            {
+                table.remove(ids)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let retired = std::mem::replace(&mut *state, RegistrationState::Cancelled);
+        drop(state);
+        drop(response);
+        drop(retired);
+        true
+    }
+
     pub(crate) fn cancel(&self) {
         let mut state = self.state.lock().unwrap();
         let retired = std::mem::replace(&mut *state, RegistrationState::Cancelled);
@@ -122,6 +179,8 @@ impl PreparedResponse {
     ) -> Self {
         // The placeholder is private and never enters the response table.
         let ids = (0, String::new());
+        let streamable = stream.is_some();
+        let subscribed = !subscribers.is_empty();
         let (partial, response, progress) = match stream {
             Some(stream) => {
                 PartialResponse::new_streamable(path, subscribers, stream, &ids, request_id)
@@ -136,6 +195,8 @@ impl PreparedResponse {
             expected_generation: connection_generation.load(Ordering::Acquire),
             connection_generation,
             controller,
+            streamable,
+            subscribed,
             request_id,
         };
         Self {

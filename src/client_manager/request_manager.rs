@@ -22,19 +22,42 @@ mod queue_builder {
     };
 
     use super::*;
+    use crate::client_manager::uploads::Uploads;
+
+    type Message = (Http3Request, crossbeam::channel::Sender<Instant>);
+    type Channel = (crossbeam::channel::Sender<Message>, crossbeam::channel::Receiver<Message>);
 
     #[derive(Clone)]
     pub struct RequestChannel {
-        channel: (
-            crossbeam::channel::Sender<(Http3Request, crossbeam::channel::Sender<Instant>)>,
-            crossbeam::channel::Receiver<(Http3Request, crossbeam::channel::Sender<Instant>)>,
-        ),
+        uploads: Uploads,
+        channel: Channel,
+        readers: Channel,
     }
 
+    #[derive(Clone)]
     pub struct RequestHead {
-        head: crossbeam::channel::Sender<(Http3Request, crossbeam::channel::Sender<Instant>)>,
+        pub(crate) uploads: Uploads,
+        head: crossbeam::channel::Sender<Message>,
+        readers: crossbeam::channel::Sender<Message>,
     }
     impl RequestHead {
+        pub(crate) fn reserve_data(
+            &self,
+            parts: &mut Vec<Http3RequestPrep>,
+            registration: &crate::client_manager::response_manager::ResponseRegistration,
+        ) -> Result<Option<crate::client_manager::uploads::Lease>, ()> {
+            let mut positions = parts.iter().enumerate().filter_map(|(i, part)| {
+                matches!(part, Http3RequestPrep::Body(c) if c.is_data()).then_some(i)
+            });
+            let Some(i) = positions.next() else { return Ok(None); };
+            if positions.next().is_some() { return Err(()); }
+            let Http3RequestPrep::Body(content) = parts.remove(i) else { unreachable!() };
+            let RequestBody::Data(reader) = content.take() else { unreachable!() };
+            let data = reader.into_inner();
+            if data.position() != 0 { return Err(()); }
+            self.uploads.reserve(registration, data.into_inner()).map(Some)
+        }
+
         pub fn send_request(
             &self,
             request: (Http3Request, crossbeam::channel::Sender<Instant>),
@@ -44,13 +67,10 @@ mod queue_builder {
         > {
             self.head.send(request)
         }
-        ///
-        ///Here we split the given body if necessary : Send body in chunks. Open a thread that read the buffer in loop, sending chunk by chunk
-        ///the body with the stream_id.
-        ///
-        ///
-        pub fn send_body(&self, stream_id: u64, chunk_size: usize, mut body: RequestBody) {
-            let body_sender = self.head.clone();
+        /// Only file and stream readers may perform blocking IO off the owner loop.
+        pub fn send_reader(&self, stream_id: u64, chunk_size: usize, body: RequestBody) {
+            debug_assert!(!matches!(body, RequestBody::Data(_)));
+            let body_sender = self.readers.clone();
             std::thread::spawn(move || {
                 let mut body = body;
                 let body_total_len = body.len();
@@ -120,7 +140,7 @@ mod queue_builder {
             chunk_size: usize,
             mut body: RequestBody,
         ) {
-            let body_sender = self.head.clone();
+            let body_sender = self.readers.clone();
             std::thread::spawn(move || {
                 let mut body = body;
                 let body_total_len = body.len();
@@ -189,29 +209,28 @@ mod queue_builder {
         }
     }
 
+    #[derive(Clone)]
     pub struct RequestQueue {
-        queue: crossbeam::channel::Receiver<(Http3Request, crossbeam::channel::Sender<Instant>)>,
+        pub(crate) uploads: Uploads,
+        queue: crossbeam::channel::Receiver<Message>,
+        readers: crossbeam::channel::Receiver<Message>,
     }
 
     impl RequestQueue {
-        pub fn pop_request(&self) -> Option<(Http3Request, crossbeam::channel::Sender<Instant>)> {
-            if let Ok(new_req) = self.queue.try_recv() {
-                #[cfg(not(target_os = "android"))]
-                debug!("sending next request [{:?}]", new_req);
-                Some(new_req)
-            } else {
-                None
-            }
+        pub(crate) fn next_request(&self, allow_reader: bool) -> Option<Message> {
+            self.queue.try_recv().ok().or_else(|| {
+                if allow_reader { self.readers.try_recv().ok() } else { None }
+            })
         }
 
         pub fn drain_stale(&self, reason: &str) -> usize {
             let started_at = Instant::now();
-            let mut drained = 0;
+            let mut drained = self.uploads.clear();
 
-            while let Ok((request, adjust_send_timer)) = self.queue.try_recv() {
+            while let Some((request, adjust_send_timer)) = self.next_request(true) {
                 drained += 1;
                 let label = request.queue_label();
-                let _ = adjust_send_timer.send(Instant::now());
+                let _ = adjust_send_timer.try_send(Instant::now());
                 debug!(
                     "[faces_diag][quic_client][request_queue] stale_request_drained reason={} label={}",
                     reason, label
@@ -236,36 +255,26 @@ mod queue_builder {
             drained
         }
     }
-    impl Clone for RequestQueue {
-        fn clone(&self) -> Self {
-            Self {
-                queue: self.queue.clone(),
-            }
-        }
-    }
-
-    impl Clone for RequestHead {
-        fn clone(&self) -> Self {
-            Self {
-                head: self.head.clone(),
-            }
-        }
-    }
-
     impl RequestChannel {
         pub fn new() -> Self {
             Self {
+                uploads: Uploads::default(),
                 channel: crossbeam::channel::unbounded(),
+                readers: crossbeam::channel::unbounded(),
             }
         }
         pub fn get_queue(&self) -> RequestQueue {
             RequestQueue {
+                uploads: self.uploads.clone(),
                 queue: self.channel.1.clone(),
+                readers: self.readers.1.clone(),
             }
         }
         pub fn get_head(&self) -> RequestHead {
             RequestHead {
+                uploads: self.uploads.clone(),
                 head: self.channel.0.clone(),
+                readers: self.readers.0.clone(),
             }
         }
     }
@@ -425,6 +434,7 @@ mod request_builder {
         payload: RequestBody,
     }
     impl Content {
+        pub(crate) fn is_data(&self) -> bool { matches!(self.payload, RequestBody::Data(_)) }
         pub fn take(self) -> RequestBody {
             self.payload
         }
@@ -511,6 +521,7 @@ mod request_builder {
         ) {
             self.registration = Some(registration);
         }
+        pub(crate) fn registration(&self) -> Option<&crate::client_manager::response_manager::ResponseRegistration> { self.registration.as_ref() }
         pub(crate) fn can_register_response(&self, generation: u64) -> bool {
             self.registration
                 .as_ref()

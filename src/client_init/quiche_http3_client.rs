@@ -37,6 +37,8 @@ pub fn run(
     connect_generation: Arc<AtomicU64>,
     run_generation: u64,
 ) -> Result<String, ()> {
+    let uploads = request_queue.uploads.connection(run_generation);
+    let mut active_writes: Vec<crate::client_manager::uploads::Watch> = Vec::new();
     let loop_started_at = Instant::now();
     let mut buf = [0; 65535];
     let mut out = [0; MAX_DATAGRAM_SIZE];
@@ -295,6 +297,10 @@ pub fn run(
             loop {
                 match http3_conn.poll(&mut conn) {
                     Ok((stream_id, quiche::h3::Event::Headers { list, more_frames })) => {
+                        use quiche::h3::NameValue;
+                        if list.iter().any(|h| h.name() == b":status" && matches!(h.value(), [b'2'..=b'5', _, _])) {
+                            uploads.finished(stream_id, &trace_id);
+                        }
                         let _ = waker_1.wake();
                         if let Err(e) = response_queue.send_response(Http3Response::new_header(
                             stream_id,
@@ -329,6 +335,7 @@ pub fn run(
                         }
                     }
                     Ok((stream_id, quiche::h3::Event::Finished)) => {
+                        uploads.finished(stream_id, &trace_id);
                         debug!("Finished stream [{stream_id}]!");
                         debug!("response received in {:?}, closing...", req_start.elapsed());
                         if let Err(e) = response_queue.send_response(Http3Response::new_body_data(
@@ -342,7 +349,8 @@ pub fn run(
                         let _ = waker_1.wake();
                         //     conn.close(true, 0x00, b"kthxbye").unwrap();
                     }
-                    Ok((_stream_id, quiche::h3::Event::Reset(e))) => {
+                    Ok((stream_id, quiche::h3::Event::Reset(e))) => {
+                        uploads.finished(stream_id, &trace_id);
                         warn!("request was reset by peer with {}, closing...", e);
                         conn.close(true, 0x00, b"kthxbye").unwrap();
                     }
@@ -389,8 +397,25 @@ pub fn run(
             // Send HTTP requests once the QUIC connection is established, and until
             // all requests have been sent.
             let trace_id = conn.trace_id().to_string();
-            if pending_bodies.is_empty() {
-                if let Some((req, adjust_send_timer)) = request_queue.pop_request() {
+            active_writes.retain_mut(|watch| watch.retain(|stream| {
+                let _ = conn.stream_shutdown(stream, quiche::Shutdown::Write, 0x10c);
+            }));
+            // The file writer and control path have their own queue. Give
+            // finite memory bodies at most one successful slice per poll.
+            if uploads.drive(&trace_id, |id, bytes, fin| {
+                match h3_conn.send_body(&mut conn, id, bytes, fin) {
+                    Ok(n) => {
+                        h3_byte_written += n;
+                        Ok(n)
+                    }
+                    Err(h3::Error::StreamBlocked | h3::Error::Done) => Ok(0),
+                    Err(_) => Err(()),
+                }
+            }) {
+                let _ = waker_1.wake();
+            }
+            {
+                if let Some((req, adjust_send_timer)) = request_queue.next_request(pending_bodies.is_empty()) {
                     my_log::debug("%%%%%% A REQ %%%");
                     my_log::debug(&req);
                     match req {
@@ -414,10 +439,13 @@ pub fn run(
                                     // send_request only queues local bytes. Install the
                                     // response owner before confirming ids, flushing UDP,
                                     // or polling another HTTP event.
+                                    let watch = header_req.registration()
+                                        .and_then(|owner| uploads.opened(owner, stream_id, &trace_id));
                                     if header_req
                                         .finish_open(stream_id, trace_id.as_str(), run_generation)
                                         .is_err()
                                     {
+                                        uploads.finished(stream_id, &trace_id);
                                         header_req.cancel_registration();
                                         let _ = conn.stream_shutdown(
                                             stream_id,
@@ -430,6 +458,9 @@ pub fn run(
                                             0x10c,
                                         );
                                         break 'header;
+                                    }
+                                    if let Some(watch) = watch {
+                                        active_writes.push(watch);
                                     }
                                     req_start = std::time::Instant::now();
                                     info!(
@@ -460,6 +491,7 @@ pub fn run(
                             }
                         }
                         Http3Request::CloseStream { stream_id } => {
+                            uploads.finished(stream_id, &trace_id);
                             match conn.stream_writable(stream_id, 512) {
                                 Ok(false) => {
                                     pending_bodies.entry(stream_id).or_default().push((
@@ -890,7 +922,7 @@ fn handle_writable(
         let len = bodies_coll.len();
         let mut can_write = true;
         for (i, (body, send_confirmation_to_reader, is_end)) in bodies_coll.iter_mut().enumerate() {
-            if body.is_empty() {
+            if body.is_empty() && !*is_end {
                 continue;
             }
 

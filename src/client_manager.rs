@@ -3,6 +3,7 @@ mod client_request_manager;
 mod persistant_stream;
 mod request_manager;
 mod response_manager;
+pub(crate) mod uploads;
 pub use body_manager::{BodyChannel, BodyHead, BodyQueue};
 pub use client_request_manager::ClientRequestManager;
 pub use persistant_stream::{KeepAlive, StreamEvent, StreamReqId};
