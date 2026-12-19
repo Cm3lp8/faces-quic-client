@@ -491,7 +491,7 @@ pub fn run(
                             }
                         }
                         Http3Request::CloseStream { stream_id } => {
-                            uploads.finished(stream_id, &trace_id);
+                            uploads.closing(stream_id, &trace_id);
                             match conn.stream_writable(stream_id, 512) {
                                 Ok(false) => {
                                     pending_bodies.entry(stream_id).or_default().push((

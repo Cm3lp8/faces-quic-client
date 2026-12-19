@@ -17,6 +17,9 @@ const COMPLETE: u8 = 1;
 const ABORT: u8 = 2;
 const EXPIRED: u8 = 3;
 const RELEASED: u8 = 4;
+// Independent of response delivery: the peer answered before our FIN.
+// Preserve this bit even if the waiter exits before the owner polls.
+const EARLY: u8 = 0x80;
 
 /// Kept by exactly one connection, never reused by a successor. Contains
 /// neither payload nor a socket. Only the owner can reset a QUIC stream.
@@ -28,18 +31,18 @@ pub(crate) struct Watch {
 
 impl Watch {
     pub(crate) fn retain(&mut self, abort: impl FnOnce(u64)) -> bool {
-        match self.live.load(Ordering::Acquire) {
-            ACTIVE => true,
-            ABORT => {
-                if let Some(stream) = self.stream.take() {
-                    abort(stream);
-                }
-                !self.owner.try_cancel_upload()
+        let state = self.live.load(Ordering::Acquire);
+        if state == ABORT || state & EARLY != 0 {
+            if let Some(stream) = self.stream.take() {
+                abort(stream);
             }
+        }
+        match state & !EARLY {
+            ACTIVE => true,
+            ABORT | EXPIRED => !self.owner.try_cancel_upload(),
             // The body and its budget are gone. Keep only the registration
             // until the ordinary waiter leaves, so a busy table can be retried.
             COMPLETE => !self.owner.streamable && self.owner.current_generation(),
-            EXPIRED => !self.owner.try_cancel_upload(),
             _ => false,
         }
     }
@@ -70,7 +73,8 @@ pub(crate) struct Lease {
 
 impl Lease {
     pub(crate) fn release(&self, expired: bool) {
-        self.pool.retire(true, |s| Arc::ptr_eq(&s.live, &self.live));
+        self.pool
+            .retire(ABORT, |s| Arc::ptr_eq(&s.live, &self.live));
         let next = if expired && !self.owner.streamable {
             EXPIRED
         } else {
@@ -78,7 +82,9 @@ impl Lease {
         };
         if self
             .live
-            .compare_exchange(COMPLETE, next, Ordering::AcqRel, Ordering::Acquire)
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state & !EARLY == COMPLETE).then_some(next | (state & EARLY))
+            })
             .is_ok()
             && next == EXPIRED
         {
@@ -102,7 +108,7 @@ pub(crate) struct Connection<'a> {
 impl Drop for Connection<'_> {
     fn drop(&mut self) {
         self.uploads
-            .retire(true, |s| s.owner.generation() == self.generation);
+            .retire(ABORT, |s| s.owner.generation() == self.generation);
     }
 }
 
@@ -141,10 +147,10 @@ impl Uploads {
     }
 
     pub(crate) fn clear(&self) -> usize {
-        self.retire(true, |_| true)
+        self.retire(ABORT, |_| true)
     }
 
-    fn retire(&self, cancel: bool, matches: impl Fn(&Slot) -> bool) -> usize {
+    fn retire(&self, state: u8, matches: impl Fn(&Slot) -> bool) -> usize {
         let mut retired = Vec::new();
         let mut cancelled = Vec::new();
         let mut count = 0;
@@ -154,16 +160,11 @@ impl Uploads {
             if matches(&slot)
                 && slot
                     .live
-                    .compare_exchange(
-                        ACTIVE,
-                        if cancel { ABORT } else { COMPLETE },
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
+                    .compare_exchange(ACTIVE, state, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
                 count += 1;
-                if cancel {
+                if state == ABORT {
                     cancelled.push(slot.owner.clone());
                 }
                 if slot.cursor.is_some() {
@@ -204,7 +205,15 @@ impl Connection<'_> {
     }
 
     pub(crate) fn finished(&self, stream: u64, connection: &str) {
-        self.uploads.retire(false, |s| {
+        self.end(stream, connection, COMPLETE | EARLY);
+    }
+
+    pub(crate) fn closing(&self, stream: u64, connection: &str) {
+        self.end(stream, connection, COMPLETE);
+    }
+
+    fn end(&self, stream: u64, connection: &str, state: u8) {
+        self.uploads.retire(state, |s| {
             s.owner.generation() == self.generation
                 && s.ids
                     .as_ref()

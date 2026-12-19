@@ -252,3 +252,37 @@ fn cancelled_waiters_do_not_accumulate_or_reset_a_finished_write() {
         }
     }
 }
+
+#[test]
+fn early_response_releases_the_write_half_once_but_keeps_the_reply() {
+    for mode in 0..4 {
+        let f = Fixture::new();
+        let pool = Uploads::default();
+        let conn = pool.connection(1);
+        for id in (0..48).step_by(4) {
+            let ids = (id, "conn".to_owned());
+            let prepared = f.prepare(false);
+            let owner = prepared.registration();
+            let lease = pool.reserve(&owner, vec![7; 16384]).unwrap();
+            let mut watch = conn.opened(&owner, id, "conn").unwrap();
+            owner.bind(&ids, 1).unwrap();
+            if mode & 1 != 0 {
+                assert!(conn.drive("conn", |_, _, _| Ok(1)));
+            }
+            conn.finished(id, "conn");
+            conn.finished(id, "conn");
+            let mut resets = Vec::new();
+            if mode & 2 == 0 {
+                assert!(watch.retain(|stream| resets.push(stream)));
+            }
+            assert!(f.table.lock().unwrap().contains_key(&ids));
+            let waiter = prepared.into_waiter(&ids).unwrap().hold_upload(Some(lease));
+            assert!(!conn.drive("conn", |_, _, _| panic!("sent after reply")));
+            drop(waiter);
+            assert!(!watch.retain(|stream| resets.push(stream)));
+            assert!(!watch.retain(|_| panic!("duplicate reset")));
+            assert_eq!(resets, [id]);
+            assert!(f.table.lock().unwrap().is_empty());
+        }
+    }
+}
